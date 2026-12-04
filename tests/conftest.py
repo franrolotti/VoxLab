@@ -99,3 +99,22 @@ def dialogue_file(tmp_path: Path) -> Path:
         "[OPERATOR]\n¿Me recibes?\n\n[COMPUTER|speed=0.9]\nAFIRMATIVO.\n", encoding="utf-8"
     )
     return path
+
+
+def write_speech_clip(
+    path: Path, seconds: float = 8.0, level: float = 0.3, sample_rate: int = 44100
+) -> Path:
+    """A WAV that looks like a recording: silence, a voiced tone, silence."""
+    import soundfile as sf
+
+    t = np.arange(int(seconds * sample_rate)) / sample_rate
+    voiced = level * np.sin(2 * np.pi * 180 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))
+    pad = np.zeros(int(0.5 * sample_rate))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path, np.concatenate([pad, voiced, pad]).astype(np.float32), sample_rate)
+    return path
+
+
+@pytest.fixture
+def speech_clip(tmp_path: Path) -> Path:
+    return write_speech_clip(tmp_path / "clip.wav")

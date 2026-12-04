@@ -1,7 +1,9 @@
+from dataclasses import replace
+
 import pytest
 import soundfile as sf
 
-from conftest import FakeBackend
+from conftest import FakeBackend, write_speech_clip
 from voxlab import cli
 
 
@@ -158,8 +160,7 @@ def test_clean_asks_for_confirmation(project, capsys, monkeypatch):
 
 
 def test_voices_add_with_long_reference_text_and_file(project, capsys):
-    clip = project / "clip.wav"
-    clip.write_bytes(b"RIFF")
+    clip = write_speech_clip(project / "clip.wav")
     long_text = "Claro, claro, sí lo noté. " * 20
     code, _ = run(
         capsys, "voices", "add", "teo", "--reference", str(clip), "--reference-text", long_text
@@ -179,3 +180,34 @@ def test_voices_add_with_long_reference_text_and_file(project, capsys):
     )
     assert code == 0
     assert (project / "voices" / "ana" / "reference.txt").read_text().strip() == "Desde archivo"
+
+
+def test_voice_styles_from_the_cli(project, capsys, monkeypatch):
+    clip = write_speech_clip(project / "fran.wav")
+    angry = write_speech_clip(project / "enojado.wav", level=0.7)
+    assert (
+        run(capsys, "voices", "add", "fran", "--reference", str(clip), "--speaker", "fake_a")[0]
+        == 0
+    )
+    code, out = run(
+        capsys, "voices", "add", "fran", "--style", "enojado", "--reference", str(angry),
+        "--reference-text", "¡Basta!", "--param", "pause=100", "--param", "temperature=1.0",
+    )  # fmt: skip
+    assert code == 0
+    assert "fran:enojado" in out.out and "reference: 8.2 s" in out.out
+    style_dir = project / "voices" / "fran" / "styles" / "enojado"
+    assert (style_dir / "reference.txt").read_text().strip() == "¡Basta!"
+    assert "temperature: 1.0" in (style_dir / "style.yaml").read_text()
+
+    code, out = run(capsys, "voices")
+    assert "enojado" in out.out
+
+    # Never load a real cloning model in tests: route the clone to the fake backend.
+    clone = FakeBackend()
+    clone.capabilities = replace(clone.capabilities, voice_cloning=True)
+    monkeypatch.setattr("voxlab.pipeline.create_clone_backend", lambda config: clone)
+    code, out = run(capsys, "say", "fran:enojado", "¡Pero qué decís!")
+    assert clone.requests[0].reference_audio == style_dir / "reference.wav"
+    assert code == 0
+    assert (project / "output" / "say_fran_enojado.wav").is_file()
+    assert run(capsys, "say", "fran:triste", "Hola")[0] == 1

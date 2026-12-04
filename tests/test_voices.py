@@ -1,4 +1,6 @@
+import numpy as np
 import pytest
+import soundfile as sf
 
 from voxlab.errors import UnknownSpeakerError, VoiceError
 from voxlab.voices.manager import VoiceManager, parse_profile
@@ -71,9 +73,8 @@ def test_folder_with_only_reference_is_cloning_voice(tmp_path):
     assert voice.reference == folder / "sample.wav"
 
 
-def test_add_voice_with_reference(tmp_path):
-    clip = tmp_path / "clip.wav"
-    clip.write_bytes(b"RIFF")
+def test_add_voice_with_reference(tmp_path, speech_clip):
+    clip = speech_clip
     manager = VoiceManager(tmp_path / "voices")
     voice = manager.add("captain", reference=clip, speaker="em_alex", language="es")
     assert voice.reference == tmp_path / "voices" / "captain" / "reference.wav"
@@ -102,8 +103,10 @@ def test_add_voice_errors(tmp_path, kwargs, message):
 def test_add_voice_rejects_non_audio(tmp_path):
     notes = tmp_path / "notes.txt"
     notes.write_text("hi")
-    with pytest.raises(VoiceError, match="Reference must be"):
+    with pytest.raises(VoiceError, match="Unsupported recording"):
         VoiceManager(tmp_path / "voices").add("x", reference=notes)
+    with pytest.raises(VoiceError, match="Reference must be"):
+        VoiceManager(tmp_path / "voices").add("x", reference=notes, prepare=False)
 
 
 @pytest.mark.parametrize(
@@ -143,9 +146,130 @@ def test_reference_transcript_is_loaded(tmp_path):
     assert VoiceManager(tmp_path / "voices").get("fran").reference_text == "Otro texto"
 
 
-def test_add_voice_saves_transcript(tmp_path):
-    clip = tmp_path / "clip.wav"
-    clip.write_bytes(b"RIFF")
-    voice = VoiceManager(tmp_path / "voices").add("fran", reference=clip, reference_text="Hola")
+def test_add_voice_saves_transcript(tmp_path, speech_clip):
+    voice = VoiceManager(tmp_path / "voices").add(
+        "fran", reference=speech_clip, reference_text="Hola"
+    )
     assert voice.reference_text == "Hola"
     assert (tmp_path / "voices" / "fran" / "reference.txt").read_text() == "Hola\n"
+
+
+def _fran_with_styles(tmp_path):
+    from conftest import write_speech_clip
+
+    root = tmp_path / "voices" / "fran"
+    write_speech_clip(root / "reference.wav")
+    (root / "reference.txt").write_text("Hola, ¿cómo andás?")
+    (root / "voice.yaml").write_text(
+        "reference: reference.wav\nlanguage: es-ar\nparams: {pause: 400}\n"
+        "styles:\n  agil: {params: {pause: 120, temperature: 1.0}, description: Rápido}\n"
+    )
+    write_speech_clip(root / "styles" / "enojado" / "reference.wav", level=0.6)
+    (root / "styles" / "enojado" / "reference.txt").write_text("¡Pero qué me estás diciendo!")
+    (root / "styles" / "enojado" / "style.yaml").write_text("preset: radio\n")
+    return VoiceManager(tmp_path / "voices")
+
+
+def test_styles_from_yaml_and_folders(tmp_path):
+    manager = _fran_with_styles(tmp_path)
+    fran = manager.get("fran")
+    assert set(fran.styles) == {"agil", "enojado"}
+
+    angry = manager.get("Fran:Enojado")
+    assert angry.name == "fran:enojado"
+    assert angry.style == "enojado" and angry.base_name == "fran"
+    assert angry.reference == tmp_path / "voices/fran/styles/enojado/reference.wav"
+    assert angry.reference_text == "¡Pero qué me estás diciendo!"
+    assert angry.preset == "radio"
+    assert angry.language == "es-ar"  # inherited
+    assert angry.params == {"pause": 400}
+
+    quick = manager.get("fran:agil")
+    assert quick.reference == fran.reference  # no clip of its own: keeps the voice's
+    assert quick.reference_text == "Hola, ¿cómo andás?"
+    assert quick.params == {"pause": 120, "temperature": 1.0}
+    assert quick.description == "Rápido"
+
+    assert manager.has("fran:agil") and not manager.has("fran:triste")
+    with pytest.raises(VoiceError, match=r"no style 'triste'.*agil, enojado"):
+        manager.get("fran:triste")
+
+
+def test_cast_can_pick_a_style(tmp_path):
+    manager = _fran_with_styles(tmp_path)
+    cast = manager.resolve_cast(
+        ["FRAN", "FRAN_ENOJADO", "OTRO"],
+        cast={"FRAN_ENOJADO": {"voice": "fran", "style": "enojado"}, "OTRO": "fran:agil"},
+    )
+    assert cast["FRAN"].name == "fran"
+    assert cast["FRAN_ENOJADO"].name == "fran:enojado"
+    assert cast["OTRO"].name == "fran:agil"
+
+
+def test_add_style_prepares_reference(tmp_path, speech_clip):
+    from conftest import write_speech_clip
+
+    manager = _fran_with_styles(tmp_path)
+    second = write_speech_clip(tmp_path / "toma2.wav", seconds=4)
+    speech_clip.with_suffix(".txt").write_text("Primera toma.")
+    second.with_suffix(".txt").write_text("Segunda toma.")
+    voice = manager.add(
+        "fran", style="divertido", reference=[speech_clip, second], params={"temperature": 1.0}
+    )
+    assert voice.name == "fran:divertido"
+    assert voice.reference_text == "Primera toma. Segunda toma."
+    assert voice.params["temperature"] == 1.0
+    report = manager.last_report
+    assert report.takes == 2
+    assert 12.0 < report.seconds < 13.5  # trimmed edges, 0.4 s gap
+    audio, rate = sf.read(voice.reference)
+    assert rate == 24000 and audio.ndim == 1
+    rms_db = 20 * np.log10(np.sqrt(np.mean(audio**2)))
+    assert abs(rms_db + 20) < 0.5  # normalised to -20 dBFS RMS
+    assert np.max(np.abs(audio)) <= 10 ** (-1 / 20) + 1e-3  # peak never above -1 dBFS
+
+    with pytest.raises(VoiceError, match="already exists"):
+        manager.add("fran", style="divertido", reference=speech_clip)
+    with pytest.raises(VoiceError, match="create the voice first"):
+        manager.add("nadie", style="x", reference=speech_clip)
+
+
+def test_prepare_reference_warns_about_clipping_and_length(tmp_path):
+    from conftest import write_speech_clip
+    from voxlab.voices.reference import prepare_reference
+
+    loud = write_speech_clip(tmp_path / "loud.wav", seconds=3, level=1.4)
+    report = prepare_reference([loud], tmp_path / "out.wav")
+    text = " ".join(report.warnings)
+    assert "clipped" in text and "only" in text
+
+
+def test_select_takes_prefers_clean_takes_that_fit(tmp_path):
+    from conftest import write_speech_clip
+    from voxlab.voices.reference import select_takes
+
+    a = write_speech_clip(tmp_path / "a.wav", seconds=8)
+    clipped = write_speech_clip(tmp_path / "b.wav", seconds=8, level=1.5)
+    tiny = write_speech_clip(tmp_path / "c.wav", seconds=1)
+    d = write_speech_clip(tmp_path / "d.wav", seconds=10)
+    long = write_speech_clip(tmp_path / "e.wav", seconds=40)
+    assert select_takes([a, clipped, tiny, d, long], max_seconds=20) == [a, d]
+    assert select_takes([clipped, long], max_seconds=5) == [long]  # clean beats short; one at least
+
+
+def test_force_updates_and_keeps_other_settings(tmp_path):
+    from conftest import write_speech_clip
+
+    manager = _fran_with_styles(tmp_path)
+    takes = [write_speech_clip(tmp_path / f"t{i}.wav", seconds=6) for i in range(5)]
+    for i, take in enumerate(takes):
+        take.with_suffix(".txt").write_text(f"Toma {i}.")
+    voice = manager.add("fran", reference=takes, max_seconds=13, overwrite=True)
+    assert voice.params == {"pause": 400}  # kept
+    assert set(voice.styles) == {"agil", "enojado"}  # kept
+    assert voice.language == "es-ar"
+    assert manager.last_report.takes == 2 and manager.last_report.available == 5
+    assert voice.reference_text == "Toma 0. Toma 1."
+
+    with pytest.raises(VoiceError, match="transcript as"):
+        manager.add("fran", reference=takes, reference_text="x", max_seconds=10, overwrite=True)

@@ -25,6 +25,7 @@ voice:
 # Use a mapping to also give a character its own default language:
 #   CRONISTA: {voice: male, language: es-ar}
 #   JOHN: {language: en}              # keeps the automatic voice
+#   FRAN_ENOJADO: fran:enojado        # a style of a voice (voices/fran/styles/enojado/)
 cast:
   NARRADOR: narrator
 

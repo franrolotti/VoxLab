@@ -48,6 +48,8 @@ POST_PARAMS: dict[str, tuple[float, float]] = {
 }
 SPEED_RANGE = (0.5, 2.0)
 LANGUAGE_KEYS = ("lang", "language")
+# Line parameter that picks a style of the speaker's voice: [FRAN|style=enojado]
+STYLE_KEYS = ("style", "estilo")
 
 
 @dataclass(frozen=True)
@@ -154,12 +156,15 @@ class Pipeline:
             strict=strict,
         )
         preset = self.presets.get(options.preset or self.config.preset.default)
-        voice_presets = {v.name: self.presets.get(v.preset) for v in cast.values() if v.preset}
         warned: set[str] = set()
         jobs = [
             self._plan_line(i, line, cast[line.speaker], options, warned)
             for i, line in enumerate(dialogue.lines)
         ]
+        # Per job, since a line's style may bring its own preset.
+        voice_presets = {
+            job.voice.name: self.presets.get(job.voice.preset) for job in jobs if job.voice.preset
+        }
         return Plan(jobs=jobs, preset=preset, voice_presets=voice_presets, cast=cast)
 
     def _plan_line(
@@ -171,7 +176,18 @@ class Pipeline:
         warned: set[str],
     ) -> LineJob:
         where = f"line {line.line_number} [{line.speaker}]"
-        params: dict[str, Any] = {**voice.params, **line.params}
+        line_params = dict(line.params)
+        for key in STYLE_KEYS:
+            if key in line_params:
+                style = str(line_params.pop(key))
+                # Restyle from the cast's profile (keeps a cast language); a voice
+                # assigned as voice:style switches from its base profile.
+                base = voice if voice.style is None else self.voices.get(voice.base_name)
+                try:
+                    voice = base.with_style(style)
+                except VoiceError as exc:
+                    raise DialogueError(f"{where}: {exc}") from exc
+        params: dict[str, Any] = {**voice.params, **line_params}
         language = self._language(params, voice, options)
         backend = self.backend_for(voice, language)
         caps = backend.capabilities

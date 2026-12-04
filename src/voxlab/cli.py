@@ -95,18 +95,73 @@ def build_parser() -> argparse.ArgumentParser:
     )
     voices.set_defaults(handler=cmd_voices)
     voices_sub = voices.add_subparsers(title="subcommands", metavar="<subcommand>")
-    add = voices_sub.add_parser("add", help="create a voice profile in the voices folder")
+    add = voices_sub.add_parser(
+        "add",
+        help="create a voice profile, or a style of a voice, in the voices folder",
+        description=(
+            "Create a voice (voices/<name>/) or, with --style, a variation of an existing "
+            "voice (voices/<name>/styles/<style>/), e.g. fran --style enojado. Recordings "
+            "are cleaned, joined and normalised into reference.wav unless --raw is given."
+        ),
+    )
     add.add_argument("name", help="voice name (lowercase, e.g. captain)")
-    add.add_argument("--reference", type=Path, help="reference clip for voice cloning")
+    add.add_argument(
+        "--style", help="create this style of an existing voice instead (e.g. enojado)"
+    )
+    add.add_argument(
+        "--reference",
+        type=Path,
+        action="append",
+        metavar="CLIP",
+        help="recording to clone (repeatable: several takes are joined; WAV, M4A, MP3…)",
+    )
     add.add_argument(
         "--reference-text",
-        help="exact transcript of the reference clip (text, or a path to a .txt file)",
+        help="exact transcript of the reference clip(s) (text, or a path to a .txt file); "
+        "default: the clip.txt next to each recording",
+    )
+    add.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="default parameter, e.g. pause=150, temperature=1.0, pitch=1 (repeatable)",
+    )
+    add.add_argument(
+        "--raw", action="store_true", help="copy a single clip as is, without cleaning it"
+    )
+    add.add_argument(
+        "--max-seconds",
+        type=float,
+        metavar="N",
+        help="use only the cleanest takes that fit in N seconds (e.g. 20)",
     )
     add.add_argument("--speaker", help="backend speaker id or blend, e.g. em_alex:0.7,am_adam:0.3")
     add.add_argument("--language", help="default language of the voice")
     add.add_argument("--description", default="", help="short description")
-    add.add_argument("--force", action="store_true", help="overwrite an existing profile")
+    add.add_argument(
+        "--force",
+        action="store_true",
+        help="update an existing voice or style (keeps the settings not given)",
+    )
     add.set_defaults(handler=cmd_voices_add)
+
+    say = sub.add_parser(
+        "say",
+        help="speak a sentence with one voice (quick test of a voice or style)",
+        description="Speak TEXT with VOICE (e.g. fran or fran:enojado) and write a WAV.",
+    )
+    say.add_argument("voice", help="voice or voice:style")
+    say.add_argument("text", help="text to speak")
+    say.add_argument("-p", "--preset", help="audio preset (default: config)")
+    say.add_argument(
+        "-o", "--output", type=Path, help="output .wav (default: output/say_<voice>.wav)"
+    )
+    say.add_argument("--language", help="language code, e.g. es-ar")
+    say.add_argument(
+        "--param", action="append", default=[], metavar="KEY=VALUE", help="line parameter"
+    )
+    say.set_defaults(handler=cmd_say)
 
     presets = sub.add_parser("presets", help="list audio presets")
     presets.set_defaults(handler=cmd_presets)
@@ -209,10 +264,18 @@ def cmd_voices(args: argparse.Namespace, config: Config) -> int:
             kind = voice.speaker
         else:
             kind = "preset"
+        styles = ", ".join(sorted(voice.styles)) or "-"
         rows.append(
-            [voice.name, voice.source, kind, voice.language or "-", _shorten(voice.description, 50)]
+            [
+                voice.name,
+                voice.source,
+                kind,
+                voice.language or "-",
+                _shorten(styles, 40),
+                _shorten(voice.description, 50),
+            ]
         )
-    _print_table(["voice", "source", "speaker", "lang", "description"], rows)
+    _print_table(["voice", "source", "speaker", "lang", "styles", "description"], rows)
     print(f"\nUser voices folder: {config.voices_dir}")
     return 0
 
@@ -220,6 +283,8 @@ def cmd_voices(args: argparse.Namespace, config: Config) -> int:
 def cmd_voices_add(args: argparse.Namespace, config: Config) -> int:
     manager = VoiceManager(config.voices_dir)
     reference_text = _text_or_file(args.reference_text)
+    full_name = f"{args.name}:{args.style}" if args.style else args.name
+    existed = manager.has(full_name) and manager.get(args.name).source == "user"
     voice = manager.add(
         args.name,
         reference=args.reference,
@@ -228,9 +293,25 @@ def cmd_voices_add(args: argparse.Namespace, config: Config) -> int:
         language=args.language,
         description=args.description,
         overwrite=args.force,
+        style=args.style,
+        params=_parse_params(args.param),
+        prepare=not args.raw,
+        max_seconds=args.max_seconds,
     )
-    print(f"✔ Created voice {voice.name!r} in {config.voices_dir / voice.name}")
-    if voice.uses_cloning:
+    folder = config.voices_dir / args.name
+    if voice.style:
+        folder = folder / "styles" / voice.style
+    action = "Updated" if existed else "Created"
+    print(f"✔ {action} {'style' if voice.style else 'voice'} {voice.name!r} in {folder}")
+    report = manager.last_report
+    if report is not None:
+        takes = f" from {report.takes} takes" if report.takes > 1 else ""
+        if report.available > report.takes:
+            takes = f" from the best {report.takes} of {report.available} takes"
+        print(f"  reference: {report.seconds:.1f} s{takes}, level {report.gain_db:+.1f} dB")
+        for warning in report.warnings:
+            log.warning("  warning: %s", warning)
+    if voice.uses_cloning and args.reference:
         backend_cls = get_backend_class(resolve_backend_name(config.tts.backend))
         clone = resolve_clone_backend_name(config.tts.clone_backend)
         if backend_cls.capabilities.voice_cloning:
@@ -242,8 +323,23 @@ def cmd_voices_add(args: argparse.Namespace, config: Config) -> int:
                 '  note: no cloning backend installed. pip install "voxlab[clone]" (Apple Silicon)'
             )
         if not voice.reference_text:
-            transcript = config.voices_dir / voice.name / "reference.txt"
-            print(f"  tip: save the exact transcript as {transcript} for better cloning")
+            print(f"  tip: save the exact transcript as {folder / 'reference.txt'}")
+        print(f'  try it: voxlab say {voice.name} "Una frase para escuchar cómo suena."')
+    return 0
+
+
+def cmd_say(args: argparse.Namespace, config: Config) -> int:
+    from voxlab.dialogue.parser import parse_dialogue
+
+    VoiceManager(config.voices_dir).get(args.voice)  # fail early on unknown voices/styles
+    header = "|".join(["VOZ", *args.param])
+    dialogue = parse_dialogue(f"[{header}]\n{args.text}\n")
+    output = args.output or config.output_dir / f"say_{args.voice.replace(':', '_')}.wav"
+    options = GenerateOptions(
+        preset=args.preset, output=output, cast={"VOZ": args.voice}, language=args.language
+    )
+    result = Pipeline(config).generate(dialogue, options)
+    print(f"✔ {result.output}  ({result.duration:.1f} s, {result.elapsed:.1f} s)")
     return 0
 
 
@@ -397,6 +493,19 @@ def _parse_assignments(items: list[str]) -> dict[str, str]:
             raise VoxLabError(f"--voice expects SPEAKER=VOICE, got {item!r}")
         cast[speaker.strip()] = voice.strip()
     return cast
+
+
+def _parse_params(items: list[str]) -> dict[str, float | str]:
+    params: dict[str, float | str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise VoxLabError(f"--param expects KEY=VALUE, got {item!r}")
+        try:
+            params[key.strip().lower()] = float(value)
+        except ValueError:
+            params[key.strip().lower()] = value.strip()
+    return params
 
 
 def _text_or_file(value: str | None) -> str | None:

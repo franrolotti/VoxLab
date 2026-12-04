@@ -70,7 +70,7 @@ def test_voice_params_are_defaults_for_lines(config):
 
 
 def test_unsupported_params_are_ignored_with_warning(config, caplog):
-    job = make_pipeline(config).plan(parse_dialogue("[A|whisper=1|style=calm]\nhola\n")).jobs[0]
+    job = make_pipeline(config).plan(parse_dialogue("[A|whisper=1|mood=calm]\nhola\n")).jobs[0]
     assert job.request.params == {}
     assert "'whisper' is not supported" in caplog.text
 
@@ -239,3 +239,29 @@ def test_language_routing_uses_installed_backends(config, monkeypatch):
     assert factory.resolve_language_backend_name("eu") is None
     with pytest.raises(DialogueError, match="does not support language 'eu'"):
         make_pipeline(config).plan(parse_dialogue("[A|lang=eu]\nkaixo\n"))
+
+
+def test_line_style_switches_reference_params_and_preset(config):
+    from conftest import write_speech_clip
+
+    root = config.voices_dir / "fran"
+    write_speech_clip(root / "reference.wav")
+    (root / "voice.yaml").write_text("reference: reference.wav\nparams: {pause: 400}\n")
+    write_speech_clip(root / "styles" / "enojado" / "reference.wav")
+    (root / "styles" / "enojado" / "style.yaml").write_text(
+        "params: {pause: 100}\npreset: sci_fi\n"
+    )
+    dialogue = parse_dialogue(
+        "[FRAN]\nHola.\n\n[FRAN|style=enojado]\n¡Basta!\n\n[FRAN|estilo=enojado|pause=50]\nYa.\n"
+    )
+    plan = make_pipeline(config, CloningBackend()).plan(dialogue)
+    normal, angry, override = plan.jobs
+    assert normal.voice.name == "fran" and normal.pause_ms == 400
+    assert angry.voice.name == "fran:enojado" and angry.pause_ms == 100
+    assert angry.request.reference_audio == root / "styles" / "enojado" / "reference.wav"
+    assert override.pause_ms == 50  # line params still win over the style
+    assert plan.voice_presets == {"fran:enojado": plan.voice_presets["fran:enojado"]}
+    assert plan.voice_presets["fran:enojado"].name == "sci_fi"
+
+    with pytest.raises(DialogueError, match=r"line 1 .*no style 'feliz'"):
+        make_pipeline(config, CloningBackend()).plan(parse_dialogue("[FRAN|style=feliz]\nHola.\n"))

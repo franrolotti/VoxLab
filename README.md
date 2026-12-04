@@ -43,6 +43,7 @@ aesthetics are **audio presets**, not a limitation of the engine.
 7. [Dialogue format](#dialogue-format)
 8. [Voices](#voices)
 9. [Voice cloning](#voice-cloning)
+   - [Voice styles (moods)](#voice-styles-moods)
    - [Basque (euskara)](#basque-euskara)
 10. [Presets](#presets)
 11. [Arcade 80s](#arcade-80s)
@@ -360,6 +361,70 @@ references (8–12 s) are faster, since the clip is part of every prompt.
 
 Only clone voices you have permission to use.
 
+### Better references
+
+`voxlab voices add` cleans every recording before saving it as
+`reference.wav`: it decodes M4A/WebM/MP3 (via ffmpeg or `afconvert`), converts
+to mono 24 kHz, trims the silence at both ends, removes low rumble, normalises
+the level and warns about clipping or clips that are too short or too long.
+Pass several `--reference` takes to join them into one reference; without
+`--reference-text`, the transcript is read from the `.txt` next to each take.
+`--raw` copies a single clip untouched.
+
+The clone copies *everything* in the reference, so the recording matters more
+than any setting: a quiet room, 10–20 s, no music, mouth ~20 cm from the mic,
+and spoken the way you want the voice to sound.
+
+### Voice styles (moods)
+
+The cloning model has no "speak angrily" switch: it reproduces the energy,
+tempo and mood of the reference. So a voice gets **styles** — the same person
+recorded in different moods:
+
+```bash
+voxlab voices add fran --style agil      --reference agil.m4a      --reference-text "..."
+voxlab voices add fran --style divertido --reference risas1.wav --reference risas2.wav
+voxlab voices add fran --style enojado   --reference enojado.wav   --param temperature=1.0
+voxlab say fran:enojado "¡Te dije que no toques eso!"      # quick test -> output/say_fran_enojado.wav
+```
+
+Each style lives in `voices/fran/styles/<style>/` (`reference.wav`,
+`reference.txt`, optional `style.yaml`) and overrides only what it sets;
+everything else (language, params, preset) comes from the voice. A style
+without its own clip just changes parameters, e.g. a quicker delivery with
+shorter pauses. Styles can also be written inline:
+
+```yaml
+# voices/fran/voice.yaml
+reference: reference.wav
+language: es-ar
+styles:
+  agil: {params: {pause: 120, temperature: 1.0}}   # same clip, snappier
+```
+
+Use a style per line, per character, or from the command line:
+
+```text
+[FRAN]
+Bueno, a ver qué pasó acá.
+
+[FRAN|style=enojado]
+¿¡Quién se comió mi alfajor!?
+```
+
+```yaml
+cast:
+  FRAN_FURIOSO: {voice: fran, style: enojado}   # or simply: fran:enojado
+```
+
+```bash
+voxlab generate escena.txt --voice NARRADOR=fran:divertido
+```
+
+`temperature` (default 0.9) makes the clone more varied and expressive when
+raised (1.0–1.1) and steadier when lowered (0.7). Styles work for every voice,
+not just cloned ones (e.g. a Kokoro voice with a `pitch`/`speed` style).
+
 ## Basque (euskara)
 
 Lines in Basque (`lang=eu`) are spoken by the two studio voices of
@@ -603,7 +668,9 @@ plus optional voice cloning on Apple Silicon.
 - GUI
 - Video, lip-sync data and diarisation
 
-Out of scope: training or fine-tuning models, music or sound-effect
+Fine-tuning the cloning model on a speaker's recordings (needs ~30 min+ of
+clean audio per voice and a CUDA GPU) may come later; styles from reference
+recordings cover moods without training. Out of scope: music or sound-effect
 generation, cloud services.
 
 ## License
