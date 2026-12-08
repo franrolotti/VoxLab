@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 from voxlab.errors import BackendError
-from voxlab.tts.ahotts import IMAGE, PLATFORM, fetch
+from voxlab.tts.ahotts import IMAGE, PLATFORM, fetch, image_available
 from voxlab.tts.base import (
     BackendCapabilities,
     ModelInfo,
@@ -308,9 +308,7 @@ class StyleTTS2Backend(TTSBackend):
                     "Run `voxlab models --download --backend styletts2` first."
                 )
             self.download()
-        if subprocess.run(
-            ["docker", "image", "inspect", IMAGE], capture_output=True, check=False
-        ).returncode:
+        if not image_available():
             subprocess.run(["docker", "pull", "--platform", PLATFORM, IMAGE], check=True)
 
         import torch

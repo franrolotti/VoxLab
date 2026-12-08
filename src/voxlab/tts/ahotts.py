@@ -89,6 +89,19 @@ _LATIN1_FIXES = str.maketrans(
 )
 
 
+def image_available() -> bool:
+    """Whether the container image is there, checked by starting a container.
+
+    With Docker Desktop's Resource Saver asleep, ``docker image inspect`` claims the
+    image does not exist (and the pull that follows hangs); ``docker run`` wakes it up.
+    """
+    command = ["docker", "run", "--rm", "--pull", "never", "--platform", PLATFORM]
+    result = subprocess.run(
+        [*command, "--network", "none", IMAGE, "true"], capture_output=True, check=False
+    )
+    return result.returncode == 0
+
+
 class AhoTTSBackend(TTSBackend):
     name = "ahotts"
     capabilities = BackendCapabilities(
@@ -159,7 +172,7 @@ class AhoTTSBackend(TTSBackend):
         fetch(f"https://huggingface.co/{repo}/resolve/{revision}/vits.onnx", target, sha256)
 
     def _pull_image(self) -> None:
-        if self._docker("image", "inspect", IMAGE).returncode == 0:
+        if image_available():
             return
         log.info("Pulling the %s container image (~120 MB)", PLATFORM)
         result = self._docker("pull", "--platform", PLATFORM, IMAGE)
@@ -180,7 +193,7 @@ class AhoTTSBackend(TTSBackend):
         if not self._engine_ready():
             self._require_download()
             self._download_engine()
-        if self._docker("image", "inspect", IMAGE).returncode != 0:
+        if not image_available():
             self._require_download()
             self._pull_image()
         self._ready = True
